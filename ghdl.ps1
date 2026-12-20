@@ -13,8 +13,8 @@ DEALINGS IN THE SOFTWARE.
 可用性、速度或安全性；镜像站点均为第三方服务，使用前请自行评估风险。请遵守当地
 法律法规及 GitHub 服务条款，仅下载你有权下载的内容。本项目与 GitHub, Inc. 及任何
 镜像提供方无关联。
-#Requires -Version 7.0
 #>
+#Requires -Version 7.0
 param(
     [Parameter(Position = 0, Mandatory = $true)]
     [string]$Url,
@@ -69,6 +69,9 @@ $MirrorPool = @(
     'https://gh.xmly.dev/',
     'https://mirror.ghproxy.com/'
 )
+# 只有 github.com 链接才走镜像前缀；其他 URL 只用直连，不把地址发给第三方代理
+$UseMirrors = $Url -match '^https?://(www\.)?github\.com/'
+if (-not $UseMirrors) { $MirrorPool = @('') }
 
 $CacheDir = Join-Path $PSScriptRoot '.cache'
 $RankCacheFile = Join-Path $CacheDir 'ghdl-rank.json'
@@ -244,7 +247,7 @@ function Invoke-Probe([string]$targetUrl, [int]$probeSec, [int64]$expectedSize) 
             if ($got) { $c.speed = $got.speed; $c.size = $got.size; $reprobed += $c }
         }
         if ($reprobed.Count -gt 0) {
-            $rest = @($working | Select-Object -Skip 2)
+            $rest = @($working | Where-Object { $reprobed -notcontains $_ })
             $working = @(@($reprobed) + @($rest) | Sort-Object speed -Descending)
         }
         else {
@@ -255,7 +258,7 @@ function Invoke-Probe([string]$targetUrl, [int]$probeSec, [int64]$expectedSize) 
 }
 
 function Read-RankCache {
-    if ($NoCache -or $CacheMinutes -le 0 -or -not (Test-Path $RankCacheFile)) { return $null }
+    if ($NoCache -or -not $UseMirrors -or $CacheMinutes -le 0 -or -not (Test-Path $RankCacheFile)) { return $null }
     try {
         $e = Get-Content $RankCacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
         $age = (Get-Date) - [datetime]$e.created
@@ -300,7 +303,7 @@ function Invoke-MirrorDownload([string]$url, [string]$outFile, [int64]$expectedS
             $got = if ($p.Count -ge 2 -and $p[1] -match '^\d+$') { [int64]$p[1] } else { 0 }
             $cur = if (Test-Path $outFile) { (Get-Item $outFile).Length } else { 0 }
             $complete = ($expectedSize -gt 0 -and $cur -eq $expectedSize) -or
-                        ($expectedSize -le 0 -and $exit -eq 0 -and $code -eq '200')
+                        ($expectedSize -le 0 -and $exit -eq 0 -and ($code -eq '200' -or $code -eq '206'))
             if ($complete) {
                 $sec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
                 $speedKb = if ($sw.Elapsed.TotalSeconds -gt 0.05) { [math]::Round($got / $sw.Elapsed.TotalSeconds / 1KB) } else { 0 }
@@ -375,7 +378,7 @@ if ($XunleiAvailable) {
 elseif (-not $IsWin) { Write-Log '非 Windows 平台：已自动禁用迅雷分支' }
 
 $fileName = [uri]::UnescapeDataString(([uri]$Url).AbsolutePath.TrimEnd('/').Split('/')[-1])
-if (-not $fileName) { Write-Error '无法从 URL 解析文件名'; exit 1 }
+if (-not $fileName) { Exit-Fail '无法从 URL 解析文件名' }
 # 未指定输出目录时：Windows 用系统"下载"文件夹（如 C:\Users\<用户>\Downloads），其他平台用 ~/Downloads
 if (-not $OutDir) {
     $OutDir = Join-Path $HOME 'Downloads'
@@ -437,10 +440,15 @@ if ($cached) {
 }
 else {
     $fresh = $true
-    $ranking = Invoke-Probe $Url $ProbeSeconds $expectedSize
-    Write-RankCache $ranking
-    $desc = if (@($ranking).Count -gt 0) { ($ranking | ForEach-Object { "$($_.name) $([math]::Round($_.speed/1KB))KB/s" }) -join ' > ' } else { '无可用' }
-    Write-Log "测速: $desc"
+    if ($UseMirrors) {
+        $ranking = Invoke-Probe $Url $ProbeSeconds $expectedSize
+        Write-RankCache $ranking
+        $desc = if (@($ranking).Count -gt 0) { ($ranking | ForEach-Object { "$($_.name) $([math]::Round($_.speed/1KB))KB/s" }) -join ' > ' } else { '无可用' }
+        Write-Log "测速: $desc"
+    }
+    else {
+        $ranking = @([pscustomobject]@{ prefix = ''; name = 'direct'; speed = 0; size = 0 })
+    }
 }
 
 if ($expectedSize -le 0 -and @($ranking).Count -gt 0) {

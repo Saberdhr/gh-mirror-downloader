@@ -31,7 +31,7 @@ param(
     [switch]$AsJson,
     [switch]$RequireSha256,
 
-    [int]$ProbeSeconds = 6,
+    [int]$ProbeSeconds = 4,
     [int]$MinSpeedKB = 100,
     [int]$CacheMinutes = 30,
     [int]$XunleiTimeoutSec = 1800,
@@ -138,14 +138,29 @@ function Get-GitHubAssetInfo([string]$url) {
                 try {
                     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ghdl-sums-" + [Guid]::NewGuid().ToString('N') + '.txt')
                     try {
-                        & $Curl -sS -L @CurlTlsArgs --retry 2 --retry-delay 1 --max-time 30 -A 'ghdl' -o $tmp -- $sums.browser_download_url 2>$null | Out-Null
-                        if (-not (Test-Path $tmp) -or (Get-Item $tmp).Length -eq 0) {
-                            try {
-                                Invoke-WebRequest -Uri $sums.browser_download_url -Headers @{ 'User-Agent' = 'ghdl' } -TimeoutSec 30 -OutFile $tmp -ErrorAction Stop
+                        # 校验文件也走镜像池：直连 GitHub 经常超时，代理通常 1-3 秒就回
+                        $mirrors = @('https://cdn.gh-proxy.com/', 'https://gh-proxy.org/', 'https://gh-proxy.com/',
+                            'https://hk.gh-proxy.com/', 'https://ghproxy.net/')
+                        $sumUrls = @($sums.browser_download_url) + @($mirrors | ForEach-Object { $_ + $sums.browser_download_url })
+                        $gotSums = $false
+                        foreach ($attempt in 1..2) {
+                            $done = @($sumUrls | ForEach-Object -Parallel {
+                                $u = $_
+                                $t = Join-Path ([IO.Path]::GetTempPath()) ("ghdl-s-" + [Guid]::NewGuid().ToString('N') + '.txt')
+                                $o = & $using:Curl -sS -L @($using:CurlTlsArgs) --max-time 4 -A 'ghdl' -o $t -w '%{http_code}' -- $u 2>$null
+                                if ($o -eq '200' -and (Test-Path $t) -and (Get-Item $t).Length -gt 0) { return $t }
+                                Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue
+                                return $null
+                            } -ThrottleLimit 6)
+                            $hit = @($done | Where-Object { $_ } | Select-Object -First 1)
+                            if ($hit.Count -gt 0) {
+                                Copy-Item -LiteralPath $hit[0] -Destination $tmp -Force
+                                $done | Where-Object { $_ } | ForEach-Object { Remove-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue }
+                                $gotSums = $true
+                                break
                             }
-                            catch { }
                         }
-                        $txt = if (Test-Path $tmp) { [IO.File]::ReadAllText($tmp) } else { '' }
+                        $txt = if ($gotSums -and (Test-Path $tmp)) { [IO.File]::ReadAllText($tmp) } else { '' }
                     }
                     finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
                     # sha256sum 格式: "<hex>  <name>" 或 PowerShell Get-FileHash 格式: "SHA256 hash of <name>:\n<hex>"
@@ -180,11 +195,12 @@ function Get-RemoteSize([string]$targetUrl, [string]$prefix) {
 
 function Invoke-Probe([string]$targetUrl, [int]$probeSec, [int64]$expectedSize) {
     $expSize = $expectedSize
-    # 阶段 1：并发粗测（512KB 采样），筛出可达通道
+    $roughSec = [math]::Min($probeSec, 3)
+    # 阶段 1：并发粗测（256KB 采样，最多 3 秒），筛出可达通道
     $raw = $MirrorPool | ForEach-Object -Parallel {
         $pref = $_
         $u = if ($pref) { $pref + $using:targetUrl } else { $using:targetUrl }
-        $out = & $using:Curl -sS -L @($using:CurlTlsArgs) --max-time $using:probeSec -r 0-524287 -o $using:NullDev -w '%{http_code} %{speed_download} %{size_download}' -- $u 2>$null
+        $out = & $using:Curl -sS -L @($using:CurlTlsArgs) --max-time $using:roughSec -r 0-262143 -o $using:NullDev -w '%{http_code} %{speed_download} %{size_download}' -- $u 2>$null
         $p = ("$out").Trim() -split '\s+'
         $name = 'direct'
         if ($pref) { try { $name = ([uri]$pref).Host } catch { $name = $pref } }
@@ -202,33 +218,37 @@ function Invoke-Probe([string]$targetUrl, [int]$probeSec, [int64]$expectedSize) 
                 ($_.code -eq '206' -and $_.size -gt 0) -or ($_.code -eq '200' -and $_.size -eq $expSize)
             }
             else {
-                ($_.code -eq '206' -and $_.size -ge 8192) -or ($_.code -eq '200' -and $_.size -ge 262144)
+                ($_.code -eq '206' -and $_.size -ge 8192) -or ($_.code -eq '200' -and $_.size -ge 131072)
             }
         } | Sort-Object speed -Descending)
 
-    # 阶段 2：前 3 名顺序复测（2MB 采样、最多 4 秒）——并发测速互相抢带宽，单测更接近真实下载速度
-    $top = @($working | Select-Object -First 3)
+    # 阶段 2：前 2 名顺序复测（256KB 采样、最多 2 秒）——并发会抢带宽导致失真，单测更接近真实下载速度
+    $top = @($working | Select-Object -First 2)
     if ($top.Count -gt 0) {
-        $reprobeSec = [math]::Min($probeSec, 4)
+        $reprobeSec = [math]::Min($probeSec, 2)
         $reprobed = @()
         foreach ($c in $top) {
             $u = if ($c.prefix) { $c.prefix + $targetUrl } else { $targetUrl }
-            $out = & $Curl -sS -L @CurlTlsArgs --max-time $reprobeSec -r 0-2097151 -o $NullDev -w '%{http_code} %{speed_download} %{size_download}' -- $u 2>$null
-            $p = ("$out").Trim() -split '\s+'
-            $code = if ($p.Count -ge 1) { $p[0] } else { '000' }
-            $sp = if ($p.Count -ge 2 -and $p[1] -match '^[\d.]+$') { [double]$p[1] } else { 0 }
-            $sz = if ($p.Count -ge 3 -and $p[2] -match '^[\d.]+$') { [double]$p[2] } else { 0 }
-            $ok = ($code -eq '206' -and $sz -gt 0) -or
-                  ($code -eq '200' -and (($expSize -gt 0 -and $sz -eq $expSize) -or ($expSize -le 0 -and $sz -ge 262144)))
-            if ($ok) {
-                $c.speed = $sp
-                $c.size = $sz
-                $reprobed += $c
+            $got = $null
+            foreach ($attempt in 1..2) {
+                $o = & $Curl -sS -L @CurlTlsArgs --max-time $reprobeSec -r 0-262143 -o $NullDev -w '%{http_code} %{speed_download} %{size_download}' -- $u 2>$null
+                $q = ("$o").Trim() -split '\s+'
+                $cd = if ($q.Count -ge 1) { $q[0] } else { '000' }
+                $spd = if ($q.Count -ge 2 -and $q[1] -match '^[\d.]+$') { [double]$q[1] } else { 0 }
+                $siz = if ($q.Count -ge 3 -and $q[2] -match '^[\d.]+$') { [double]$q[2] } else { 0 }
+                $valid = ($cd -eq '206' -and $siz -gt 0) -or
+                         ($cd -eq '200' -and (($expSize -gt 0 -and $siz -eq $expSize) -or ($expSize -le 0 -and $siz -ge 131072)))
+                if ($valid) { $got = [pscustomobject]@{ speed = $spd; size = $siz }; break }
+                if ($attempt -eq 1) { Start-Sleep -Milliseconds 400 }
             }
+            if ($got) { $c.speed = $got.speed; $c.size = $got.size; $reprobed += $c }
         }
         if ($reprobed.Count -gt 0) {
-            $rest = @($working | Select-Object -Skip 3)
+            $rest = @($working | Select-Object -Skip 2)
             $working = @(@($reprobed) + @($rest) | Sort-Object speed -Descending)
+        }
+        else {
+            Write-Log '阶段 2 复测未取到结果，沿用粗测排名'
         }
     }
     return , $working
@@ -260,9 +280,9 @@ function Invoke-MirrorDownload([string]$url, [string]$outFile, [int64]$expectedS
     foreach ($cand in $ranking) {
         $name = if ($cand.name) { $cand.name } else { Get-MirrorName $cand.prefix }
         $u = if ($cand.prefix) { $cand.prefix + $url } else { $url }
-        # 动态限速：低于该通道实测速度的 40%（下限 MinSpeedKB，上限 1MB/s）持续 10 秒就换线；-Relaxed 时放宽
+        # 动态限速：低于该通道实测速度的 25%（下限 MinSpeedKB，上限 1MB/s）持续 10 秒就换线；-Relaxed 时放宽
         $candSpeed = if ($cand.speed) { [double]$cand.speed } else { 0 }
-        $speedLimit = if ($Relaxed) { 10240 } else { [int][math]::Max($MinSpeedKB * 1024, [math]::Min($candSpeed * 0.4, 1MB)) }
+        $speedLimit = if ($Relaxed) { 10240 } else { [int][math]::Max($MinSpeedKB * 1024, [math]::Min($candSpeed * 0.25, 1MB)) }
         $speedTime = if ($Relaxed) { 30 } else { 10 }
         $tryNoResume = $false
         while ($true) {

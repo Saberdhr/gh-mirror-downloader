@@ -13,23 +13,37 @@ GitHub release 下载器（PowerShell 7+）。不维护静态镜像名单，每�
 
 ## 环境要求
 
-- PowerShell 7+（`pwsh`）
+- Windows 10/11，PowerShell 7+（`pwsh`）
 - `curl.exe`（Windows 10/11 自带）
 - 迅雷（可选；不需要时加 `-NoXunlei`，或把 `-XunleiDir` 指向迅雷下载目录）
 
-## 用法
+## 快速开始
+
+### 1. 检查环境
 
 ```powershell
-pwsh -File ghdl.ps1 "<release下载URL>" <输出目录>
+pwsh --version        # 需要 7.x；没有的话：winget install Microsoft.PowerShell
+curl.exe --version    # Windows 10/11 自带
 ```
 
-示例：
+### 2. 获取脚本（二选一）
 
 ```powershell
-pwsh -File ghdl.ps1 "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip" ./downloads
+# 方式 A：只下载单文件
+Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Saberdhr/gh-mirror-downloader/main/ghdl.ps1" -OutFile ghdl.ps1
+
+# 方式 B：克隆整个仓库
+git clone https://github.com/Saberdhr/gh-mirror-downloader.git
+cd gh-mirror-downloader
 ```
 
-输出示例：
+### 3. 下载第一个文件
+
+```powershell
+pwsh -File .\ghdl.ps1 "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip" .\downloads
+```
+
+预期输出：
 
 ```
 [ghdl] 源: ripgrep-14.1.1-x86_64-pc-windows-msvc.zip | 大小: 2.0 MB | sha256: 有(ripgrep-14.1.1-x86_64-pc-windows-msvc.zip.sha256)
@@ -38,6 +52,57 @@ pwsh -File ghdl.ps1 "https://github.com/BurntSushi/ripgrep/releases/download/14.
 [ghdl] 校验: OK (ripgrep-14.1.1-x86_64-pc-windows-msvc.zip.sha256) d0f53402...
 [ghdl] 完成: ./downloads/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip
 ```
+
+文件会出现在 `.\downloads\` 目录下，校验通过才算成功。
+
+## 用法
+
+基本格式：
+
+```powershell
+pwsh -File ghdl.ps1 "<下载URL>" [<输出目录>] [参数]
+```
+
+- 第 1 个参数是必填的下载 URL（如 `https://github.com/<owner>/<repo>/releases/download/<tag>/<文件名>`）
+- 第 2 个参数是输出目录，可省略，默认当前目录；目录不存在会自动创建
+- 文件名自动从 URL 最后一段解析，无需手动指定
+
+### 输出怎么看
+
+| 行 | 含义 |
+|---|---|
+| `源: ...` | 文件名、大小、是否拿到官方 SHA256（括号里是来源：`api` / `sha256sums.txt` / 参数） |
+| `测速: a > b > c` 或 `排名(缓存 N h 前)` | 本次通道测速排名；带“缓存”表示用了 24 小时内的旧排名 |
+| `换线: ... 失败 (...)` | 某条通道中途失败/掉速，已自动换下一条并续传 |
+| `下载: <通道> ...` | 最终用哪条通道下完、耗时和平均速度 |
+| `校验: OK (...)` | SHA256 与官方值一致；`无官方校验值` 则只记录实际值 |
+| `完成: <路径>` | 最终文件路径 |
+
+### 常见场景
+
+| 场景 | 命令 |
+|---|---|
+| 下载到指定目录 | `pwsh -File ghdl.ps1 "<URL>" D:\downloads` |
+| 已存在且校验通过时直接跳过（默认行为）；想强制重下 | `pwsh -File ghdl.ps1 "<URL>" . -Force` |
+| 不用迅雷（或非 Windows / 没装迅雷） | `pwsh -File ghdl.ps1 "<URL>" . -NoXunlei` |
+| 迅雷落盘目录不是默认的 `D:\迅雷下载` | `pwsh -File ghdl.ps1 "<URL>" . -XunleiDir "E:\迅雷下载"` |
+| 手动指定 SHA256 校验值 | `pwsh -File ghdl.ps1 "<URL>" . -Sha256 <64位hex>` |
+| 怀疑缓存排名过时，强制重新测速 | `pwsh -File ghdl.ps1 "<URL>" . -NoCache` |
+| 在脚本/自动化里调用，要机器可读输出 | `pwsh -File ghdl.ps1 "<URL>" . -AsJson`，按退出码判断成败 |
+| 觉得 100KB/s 可用门槛不合适 | 加 `-MinSpeedKB 50`（调低）或 `-MinSpeedKB 200`（调高） |
+
+### 退出码
+
+- `0`：下载成功且校验通过（或文件已存在且校验通过）
+- `1`：失败（无可用通道、迅雷失败、校验不匹配等）
+
+### 常见问题
+
+- **提示 `pwsh` 不是命令**：没装 PowerShell 7，执行 `winget install Microsoft.PowerShell`，或用 `pwsh --version` 确认版本 ≥ 7。
+- **脚本被安全策略拦截**：`pwsh -ExecutionPolicy Bypass -File .\ghdl.ps1 "<URL>" .\downloads`
+- **校验失败，文件被改名 `.bad`**：镜像返回了错误页或内容不符，换个时间重试，或加 `-NoCache` 重新测速；确认无误后可手动核对 `-Sha256`。
+- **迅雷分支超时/失败**：确认迅雷已安装并能启动；或加 `-NoXunlei` 只用镜像下载。
+- **GitHub API 限流（匿名 60 次/小时）**：脚本会自动退回“只记录实际 SHA256”模式，不影响下载；配置 `GH_TOKEN` 环境变量可提高限额。
 
 ### 参数
 

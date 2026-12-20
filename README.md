@@ -101,8 +101,8 @@ pwsh -File ghdl.ps1 "<下载URL>" [<输出目录>] [参数]
 pwsh -NoProfile -File ghdl.ps1 "<URL>" <输出目录> -AsJson
 ```
 
-- `-AsJson` 时 stdout 只有一段 JSON（`ok` / `file` / `mirror` / `bytes` / `seconds` / `speedKb` / `sha256` / `verified` / `via`），日志不输出，便于解析
-- 用退出码判断成败：`0` 成功，`1` 失败；失败原因看 stderr/日志（非 `-AsJson` 模式）或 `.bad` 文件
+- `-AsJson` 时 stdout 只有一段 JSON：成功为 `{ok:true, file, mirror, bytes, seconds, speedKb, sha256, verified, via}`，失败为 `{ok:false, error}`，日志不输出，便于解析
+- 用退出码判断成败：`0` 成功，`1` 失败；失败原因在 `-AsJson` 的 `error` 字段里（非 `-AsJson` 模式看最后一行 `失败: ...`）或 `.bad` 文件
 - 建议加 `-NoProfile` 减少启动开销；首次运行会并发测速约 6 秒，之后 24 小时内走缓存
 - 需要鉴权或提高 GitHub API 限额时，设置环境变量 `GH_TOKEN`（脚本会自动带上 `Authorization: Bearer`）
 - 非 Windows 平台自动禁用迅雷分支；Windows 未安装迅雷时也会自动禁用
@@ -165,9 +165,9 @@ $MirrorPool = @(
 
 ## 说明
 
-- 迅雷分支依赖 Windows COM 组件 `ThunderAgent.Agent64` 和本机迅雷安装，非 Windows 或未安装迅雷时请加 `-NoXunlei`。
+- 迅雷分支依赖 Windows COM 组件 `ThunderAgent.Agent64` 和本机迅雷安装；非 Windows 或未安装迅雷时会自动禁用，也可以显式加 `-NoXunlei`。
 - 无官方校验值可获取时，脚本会记录实际 SHA256 并在输出中注明。
-- 本脚本为 Windows PowerShell 7 环境编写，依赖 `curl.exe`。
+- 脚本要求 PowerShell 7+，使用 `curl`（Windows 为 `curl.exe`，Linux/macOS 为 `curl`）。
 
 ## 免责声明 / Disclaimer
 

@@ -76,6 +76,14 @@ function Write-Log([string]$msg) {
     if (-not $AsJson) { Write-Host "[ghdl] $msg" }
 }
 
+function Exit-Fail([string]$msg) {
+    if ($AsJson) {
+        [pscustomobject]@{ ok = $false; error = $msg } | ConvertTo-Json -Depth 4
+    }
+    else { Write-Host "[ghdl] 失败: $msg" }
+    exit 1
+}
+
 function Format-Size([double]$bytes) {
     if ($bytes -ge 1GB) { return '{0:N2} GB' -f ($bytes / 1GB) }
     if ($bytes -ge 1MB) { return '{0:N1} MB' -f ($bytes / 1MB) }
@@ -382,7 +390,7 @@ if (-not $result) {
             catch { Write-Log "迅雷失败: $_" }
         }
     }
-    if (-not $dl.ok) { Write-Log '失败: 所有通道均未完成下载'; exit 1 }
+    if (-not $dl.ok) { Exit-Fail '所有通道均未完成下载' }
     $result = [pscustomobject]@{ ok = $true; file = $outFile; mirror = $dl.mirror; bytes = (Get-Item $outFile).Length; seconds = $dl.seconds; speedKb = $dl.speedKb; sha256 = $expectedSha; verified = $false; via = 'mirror' }
     if ($result.via -eq 'mirror') {
         Write-Log ("下载: {0} {1} 用时 {2}s ({3} KB/s)" -f $result.mirror, (Format-Size $result.bytes), $result.seconds, $result.speedKb)
@@ -395,8 +403,7 @@ if ($expectedSha) {
     if ($actualSha -ne $expectedSha) {
         $bad = "$outFile.bad"
         Move-Item -LiteralPath $outFile -Destination $bad -Force
-        Write-Log "校验失败: 期望 $expectedSha 实得 $actualSha，已改名 $bad"
-        exit 1
+        Exit-Fail "校验失败: 期望 $expectedSha 实得 $actualSha，已改名 $bad"
     }
     $result.verified = $true
     Write-Log ("校验: OK ({0}) {1}" -f $shaSource, $actualSha)

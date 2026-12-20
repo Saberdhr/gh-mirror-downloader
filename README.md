@@ -1,13 +1,13 @@
 # ghdl.ps1
 
-GitHub release 下载器（PowerShell 7+）。不维护静态镜像名单，每次使用时现场并发测速，选最快的通道下载，并自动做 SHA256 校验。
+GitHub release 下载器（PowerShell 7+）。不维护静态镜像名单，每次使用时现场测速（缓存 30 分钟内可复用），选最快的通道下载，并自动做 SHA256 校验。
 
 ## 特性
 
-- **候选池现场测速**：直连 + 一批 GitHub 代理，每次并发探测（6 秒 range 请求），按实测速度排序
-- **排名缓存**：测速结果缓存 24 小时（脚本所在目录下的 `.cache/ghdl-rank.json`），过期自动重测；缓存里的通道全部失败时也会重测
-- **断点续传 + 自动换线**：`curl -C -` 续传；20 秒低于 50KB/s 或返回异常时自动换下一条通道，代理返回的错误页会回滚文件长度
-- **SHA256 校验**：自动从 GitHub API 的 `assets[].digest` 或 release 里的 `sha256sums.txt` / `*.sha256` 取官方校验值；不匹配时把文件改名为 `.bad` 并报错退出
+- **候选池现场测速（两阶段）**：直连 + 一批 GitHub 代理，阶段 1 并发粗测（512KB 采样）筛出可达通道，阶段 2 对前 3 名顺序复测（2MB 采样，避免并发抢带宽导致排名失真），按实测速度排序
+- **排名缓存**：测速结果缓存 30 分钟（脚本所在目录下的 `.cache/ghdl-rank.json`，`-CacheMinutes` 可调），过期自动重测；缓存里的通道全部失败时也会重测
+- **断点续传 + 动态换线**：`curl -C -` 续传；单条通道速度低于它实测速度的 40%（下限 `-MinSpeedKB`，上限 1MB/s）持续 10 秒或返回异常时自动换下一条通道；所有通道都被限速中断后，自动放宽限速重试一遍；服务器不支持 Range 时自动从头重试；代理返回的错误页会回滚文件长度
+- **SHA256 校验**：自动从 GitHub API 的 `assets[].digest` 或 release 里的 `sha256sums.txt` / `checksums.txt` / `*.sha256` 取官方校验值；不匹配时把文件改名为 `.bad` 并报错退出；`-RequireSha256` 可在拿不到官方校验值时直接中止
 - **迅雷兜底（可选，仅 Windows）**：目标 ≥500MB 或没有任何通道达到 100KB/s 时，自动通过迅雷 COM 接口投递任务；未装迅雷或非 Windows 自动跳过
 - **简洁输出**：只打印几行 `[ghdl]` 摘要，支持 `-AsJson`
 
@@ -73,9 +73,9 @@ pwsh -File ghdl.ps1 "<下载URL>" [<输出目录>] [参数]
 
 | 行 | 含义 |
 |---|---|
-| `源: ...` | 文件名、大小、是否拿到官方 SHA256（括号里是来源：`api` / `sha256sums.txt` / 参数） |
-| `测速: a > b > c` 或 `排名(缓存 N h 前)` | 本次通道测速排名；带“缓存”表示用了 24 小时内的旧排名 |
-| `换线: ... 失败 (...)` | 某条通道中途失败/掉速，已自动换下一条并续传 |
+| `源: ...` | 文件名、大小、是否拿到官方 SHA256（括号里是来源：`api` / 校验文件名 / 参数） |
+| `测速: a > b > c` 或 `排名(缓存 N 分钟前)` | 本次通道测速排名；带“缓存”表示用了 30 分钟内的旧排名（`-CacheMinutes` 可调） |
+| `换线: ... 失败 (...)` | 某条通道中途失败/掉速（如 `低于 100KB/s 持续 10s`），已自动换下一条并续传 |
 | `下载: <通道> ...` | 最终用哪条通道下完、耗时和平均速度 |
 | `校验: OK (...)` | SHA256 与官方值一致；`无官方校验值` 则只记录实际值 |
 | `完成: <路径>` | 最终文件路径 |
@@ -87,9 +87,12 @@ pwsh -File ghdl.ps1 "<下载URL>" [<输出目录>] [参数]
 | 下载到指定目录（不传则默认下到系统“下载”文件夹） | `pwsh -File ghdl.ps1 "<URL>" D:\downloads` |
 | 已存在且校验通过时直接跳过（默认行为）；想强制重下 | `pwsh -File ghdl.ps1 "<URL>" -Force` |
 | 不用迅雷（或非 Windows / 没装迅雷） | `pwsh -File ghdl.ps1 "<URL>" -NoXunlei` |
+| 强制走迅雷（比如想验证迅雷分支） | `pwsh -File ghdl.ps1 "<URL>" -ForceXunlei` |
 | 迅雷落盘目录不是默认位置（`D:\迅雷下载` 不存在时用 `~/Downloads`） | `pwsh -File ghdl.ps1 "<URL>" -XunleiDir "E:\迅雷下载"` |
 | 手动指定 SHA256 校验值 | `pwsh -File ghdl.ps1 "<URL>" -Sha256 <64位hex>` |
+| 要求必须有官方 SHA256，否则拒绝下载 | `pwsh -File ghdl.ps1 "<URL>" -RequireSha256` |
 | 怀疑缓存排名过时，强制重新测速 | `pwsh -File ghdl.ps1 "<URL>" -NoCache` |
+| 调整排名缓存有效期（默认 30 分钟；0 = 不缓存） | `pwsh -File ghdl.ps1 "<URL>" -CacheMinutes 10` |
 | 在脚本/自动化里调用，要机器可读输出 | `pwsh -File ghdl.ps1 "<URL>" -AsJson`，按退出码判断成败 |
 | 觉得 100KB/s 可用门槛不合适 | 加 `-MinSpeedKB 50`（调低）或 `-MinSpeedKB 200`（调高） |
 
@@ -103,8 +106,9 @@ pwsh -NoProfile -File ghdl.ps1 "<URL>" [<输出目录>] -AsJson
 
 - `-AsJson` 时 stdout 只有一段 JSON：成功为 `{ok:true, file, mirror, bytes, seconds, speedKb, sha256, verified, via}`，失败为 `{ok:false, error}`，日志不输出，便于解析
 - 用退出码判断成败：`0` 成功，`1` 失败；失败原因在 `-AsJson` 的 `error` 字段里（非 `-AsJson` 模式看最后一行 `失败: ...`）或 `.bad` 文件
-- 建议加 `-NoProfile` 减少启动开销；首次运行会并发测速约 6 秒，之后 24 小时内走缓存
-- 需要鉴权或提高 GitHub API 限额时，设置环境变量 `GH_TOKEN`（脚本会自动带上 `Authorization: Bearer`）
+- 建议加 `-NoProfile` 减少启动开销；测速为两阶段（并发粗测约 6 秒 + 前 3 名顺序复测），之后 30 分钟内走缓存
+- 需要鉴权或提高 GitHub API 限额时，设置环境变量 `GH_TOKEN`；未设置时脚本会自动尝试本机 `gh auth token`
+- 对安全要求高时可加 `-RequireSha256`：拿不到官方校验值直接中止，不做“只记录实际哈希”的降级
 - 非 Windows 平台自动禁用迅雷分支；Windows 未安装迅雷时也会自动禁用
 
 ### 退出码
@@ -117,6 +121,7 @@ pwsh -NoProfile -File ghdl.ps1 "<URL>" [<输出目录>] -AsJson
 - **提示 `pwsh` 不是命令**：没装 PowerShell 7，执行 `winget install Microsoft.PowerShell`，或用 `pwsh --version` 确认版本 ≥ 7。
 - **脚本被安全策略拦截**：`pwsh -ExecutionPolicy Bypass -File .\ghdl.ps1 "<URL>"`
 - **校验失败，文件被改名 `.bad`**：镜像返回了错误页或内容不符，换个时间重试，或加 `-NoCache` 重新测速；确认无误后可手动核对 `-Sha256`。
+- **下载速度慢但没换线**：确认没有用 `-MinSpeedKB` 调低门槛；动态阈值 = max(MinSpeedKB, 该通道实测速度 × 40%)，最高 1MB/s；也可以直接加 `-NoCache` 重新测速。
 - **迅雷分支超时/失败**：确认迅雷已安装并能启动；或加 `-NoXunlei` 只用镜像下载。
 - **GitHub API 限流（匿名 60 次/小时）**：脚本会自动退回“只记录实际 SHA256”模式，不影响下载；设置 `GH_TOKEN` 环境变量可提高限额。
 - **Linux/macOS**：`curl` 与 `pwsh` 需自行安装；脚本会自动禁用迅雷分支，curl 的空设备参数 `NUL` 会自动换成 `/dev/null`。
@@ -128,12 +133,15 @@ pwsh -NoProfile -File ghdl.ps1 "<URL>" [<输出目录>] -AsJson
 | `-Url`（位置 0，必填） | 要下载的 URL |
 | `-OutDir`（位置 1） | 输出目录，默认系统“下载”文件夹（如 `C:\Users\<用户名>\Downloads` / `~/Downloads`） |
 | `-Sha256 <hex>` | 手动指定校验值（覆盖自动获取的值） |
+| `-RequireSha256` | 拿不到官方 SHA256 时直接中止，不降级为“只记录实际哈希” |
 | `-NoXunlei` | 禁用迅雷兜底 |
+| `-ForceXunlei` | 强制走迅雷（跳过镜像） |
 | `-NoCache` | 忽略排名缓存，强制重新测速 |
+| `-CacheMinutes <n>` | 排名缓存有效期（分钟），默认 30；0 = 不缓存 |
 | `-Force` | 即使目标文件已存在且校验通过也重新下载 |
 | `-AsJson` | 输出 JSON 摘要而不是日志行 |
-| `-ProbeSeconds <n>` | 测速探测超时秒数，默认 6 |
-| `-MinSpeedKB <n>` | 判定通道可用的最低速度（KB/s），默认 100 |
+| `-ProbeSeconds <n>` | 阶段 1 并发测速超时秒数，默认 6（阶段 2 复测最多 4 秒） |
+| `-MinSpeedKB <n>` | 判定通道可用 / 动态限速的最低速度（KB/s），默认 100 |
 | `-XunleiTimeoutSec <n>` | 迅雷等待超时秒数，默认 1800 |
 | `-XunleiDir <path>` | 迅雷落盘目录；默认自动（有 `D:\迅雷下载` 用它，否则 `~/Downloads`） |
 
@@ -152,10 +160,10 @@ $MirrorPool = @(
 
 ## 工作流程
 
-1. 解析文件名；对 GitHub release URL 调用 API 取文件大小和官方 SHA256
-2. 若目标文件已存在且大小/校验通过，直接结束
-3. 读取 24 小时内的测速排名缓存；没有则并发测速并写入缓存
-4. 按排名依次尝试下载，失败自动换线并续传；全部失败则重新测速或转迅雷
+1. 解析文件名；对 GitHub release URL 调用 API 取文件大小和官方 SHA256（`-RequireSha256` 且取不到则中止）
+2. 若目标文件已存在且大小/校验通过，直接结束（`-Force` 会删掉旧文件重新下载）
+3. 读取 30 分钟内的测速排名缓存；没有则两阶段测速（并发粗测 512KB + 前 3 名顺序复测 2MB）并写入缓存
+4. 按排名依次尝试下载，低于动态阈值自动换线并续传；全部失败则重新测速或转迅雷；仍失败则放宽限速重试
 5. 对结果做 SHA256 校验
 
 ## 说明

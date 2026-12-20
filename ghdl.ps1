@@ -1,6 +1,6 @@
 <#
-GitHub 下载器：候选池现场测速 → 24h 排名缓存 → curl 续传自动换线 → SHA256 校验 → 大文件走迅雷。
-用法: pwsh -File ghdl.ps1 <url> [<outdir>] [-Sha256 <hex>] [-NoXunlei] [-NoCache] [-Force] [-AsJson]
+GitHub 下载器：候选池现场测速（两阶段）→ 排名缓存 → curl 续传动态换线 → SHA256 校验 → 大文件走迅雷。
+用法: pwsh -File ghdl.ps1 <url> [<outdir>] [-Sha256 <hex>] [-RequireSha256] [-NoXunlei] [-ForceXunlei] [-NoCache] [-CacheMinutes <n>] [-Force] [-AsJson]
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
 INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
@@ -25,12 +25,15 @@ param(
     [string]$Sha256,
 
     [switch]$NoXunlei,
+    [switch]$ForceXunlei,
     [switch]$NoCache,
     [switch]$Force,
     [switch]$AsJson,
+    [switch]$RequireSha256,
 
     [int]$ProbeSeconds = 6,
     [int]$MinSpeedKB = 100,
+    [int]$CacheMinutes = 30,
     [int]$XunleiTimeoutSec = 1800,
     [string]$XunleiDir
 )
@@ -69,7 +72,6 @@ $MirrorPool = @(
 
 $CacheDir = Join-Path $PSScriptRoot '.cache'
 $RankCacheFile = Join-Path $CacheDir 'ghdl-rank.json'
-$RankTtlHours = 24
 $XunleiThresholdBytes = [int64]500 * 1MB
 
 function Write-Log([string]$msg) {
@@ -98,6 +100,13 @@ function Get-MirrorName([string]$prefix) {
 function Get-GitHubHeaders {
     $h = @{ 'User-Agent' = 'ghdl'; Accept = 'application/vnd.github+json' }
     $tok = if ($env:GH_TOKEN) { $env:GH_TOKEN } elseif ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { $null }
+    if (-not $tok -and (Get-Command gh -ErrorAction SilentlyContinue)) {
+        try {
+            $out = & gh auth token 2>$null
+            if ($LASTEXITCODE -eq 0 -and $out) { $tok = ("$out").Trim() }
+        }
+        catch { }
+    }
     if ($tok) { $h['Authorization'] = "Bearer $tok" }
     return $h
 }
@@ -120,12 +129,22 @@ function Get-GitHubAssetInfo([string]$url) {
             $digest = $Matches[1].ToLower(); $src = 'api'
         }
         if (-not $digest) {
-            $sums = @($rel.assets) | Where-Object { $_.name -match '^(?i)sha256sums?(\.txt)?$' -or $_.name -eq "$asset.sha256" } | Select-Object -First 1
+            $sums = @($rel.assets) | Where-Object {
+                $_.name -match '^(?i)(sha256sums?|checksums?)(\.(txt|sha256))?$' -or
+                $_.name -match '^(?i)sha256sums?(\.txt)?$' -or
+                $_.name -eq "$asset.sha256" -or $_.name -eq "$asset.sha256.txt"
+            } | Select-Object -First 1
             if ($sums) {
                 try {
                     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ghdl-sums-" + [Guid]::NewGuid().ToString('N') + '.txt')
                     try {
-                        & $Curl -sS -L @CurlTlsArgs --max-time 20 -A 'ghdl' -o $tmp -- $sums.browser_download_url 2>$null | Out-Null
+                        & $Curl -sS -L @CurlTlsArgs --retry 2 --retry-delay 1 --max-time 30 -A 'ghdl' -o $tmp -- $sums.browser_download_url 2>$null | Out-Null
+                        if (-not (Test-Path $tmp) -or (Get-Item $tmp).Length -eq 0) {
+                            try {
+                                Invoke-WebRequest -Uri $sums.browser_download_url -Headers @{ 'User-Agent' = 'ghdl' } -TimeoutSec 30 -OutFile $tmp -ErrorAction Stop
+                            }
+                            catch { }
+                        }
                         $txt = if (Test-Path $tmp) { [IO.File]::ReadAllText($tmp) } else { '' }
                     }
                     finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
@@ -161,10 +180,11 @@ function Get-RemoteSize([string]$targetUrl, [string]$prefix) {
 
 function Invoke-Probe([string]$targetUrl, [int]$probeSec, [int64]$expectedSize) {
     $expSize = $expectedSize
+    # 阶段 1：并发粗测（512KB 采样），筛出可达通道
     $raw = $MirrorPool | ForEach-Object -Parallel {
         $pref = $_
         $u = if ($pref) { $pref + $using:targetUrl } else { $using:targetUrl }
-        $out = & $using:Curl -sS -L @($using:CurlTlsArgs) --max-time $using:probeSec -r 0-2097151 -o $using:NullDev -w '%{http_code} %{speed_download} %{size_download}' -- $u 2>$null
+        $out = & $using:Curl -sS -L @($using:CurlTlsArgs) --max-time $using:probeSec -r 0-524287 -o $using:NullDev -w '%{http_code} %{speed_download} %{size_download}' -- $u 2>$null
         $p = ("$out").Trim() -split '\s+'
         $name = 'direct'
         if ($pref) { try { $name = ([uri]$pref).Host } catch { $name = $pref } }
@@ -185,16 +205,42 @@ function Invoke-Probe([string]$targetUrl, [int]$probeSec, [int64]$expectedSize) 
                 ($_.code -eq '206' -and $_.size -ge 8192) -or ($_.code -eq '200' -and $_.size -ge 262144)
             }
         } | Sort-Object speed -Descending)
+
+    # 阶段 2：前 3 名顺序复测（2MB 采样、最多 4 秒）——并发测速互相抢带宽，单测更接近真实下载速度
+    $top = @($working | Select-Object -First 3)
+    if ($top.Count -gt 0) {
+        $reprobeSec = [math]::Min($probeSec, 4)
+        $reprobed = @()
+        foreach ($c in $top) {
+            $u = if ($c.prefix) { $c.prefix + $targetUrl } else { $targetUrl }
+            $out = & $Curl -sS -L @CurlTlsArgs --max-time $reprobeSec -r 0-2097151 -o $NullDev -w '%{http_code} %{speed_download} %{size_download}' -- $u 2>$null
+            $p = ("$out").Trim() -split '\s+'
+            $code = if ($p.Count -ge 1) { $p[0] } else { '000' }
+            $sp = if ($p.Count -ge 2 -and $p[1] -match '^[\d.]+$') { [double]$p[1] } else { 0 }
+            $sz = if ($p.Count -ge 3 -and $p[2] -match '^[\d.]+$') { [double]$p[2] } else { 0 }
+            $ok = ($code -eq '206' -and $sz -gt 0) -or
+                  ($code -eq '200' -and (($expSize -gt 0 -and $sz -eq $expSize) -or ($expSize -le 0 -and $sz -ge 262144)))
+            if ($ok) {
+                $c.speed = $sp
+                $c.size = $sz
+                $reprobed += $c
+            }
+        }
+        if ($reprobed.Count -gt 0) {
+            $rest = @($working | Select-Object -Skip 3)
+            $working = @(@($reprobed) + @($rest) | Sort-Object speed -Descending)
+        }
+    }
     return , $working
 }
 
 function Read-RankCache {
-    if ($NoCache -or -not (Test-Path $RankCacheFile)) { return $null }
+    if ($NoCache -or $CacheMinutes -le 0 -or -not (Test-Path $RankCacheFile)) { return $null }
     try {
         $e = Get-Content $RankCacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
         $age = (Get-Date) - [datetime]$e.created
-        if ($age.TotalHours -le $RankTtlHours -and @($e.ranking).Count -gt 0) {
-            return [pscustomobject]@{ ageHours = [math]::Round($age.TotalHours, 1); ranking = @($e.ranking) }
+        if ($age.TotalMinutes -le $CacheMinutes -and @($e.ranking).Count -gt 0) {
+            return [pscustomobject]@{ ageMinutes = [math]::Round($age.TotalMinutes, 1); ranking = @($e.ranking) }
         }
     }
     catch { }
@@ -210,42 +256,57 @@ function Write-RankCache($ranking) {
     catch { }
 }
 
-function Invoke-MirrorDownload([string]$url, [string]$outFile, [int64]$expectedSize, $ranking) {
+function Invoke-MirrorDownload([string]$url, [string]$outFile, [int64]$expectedSize, $ranking, [switch]$Relaxed) {
     foreach ($cand in $ranking) {
         $name = if ($cand.name) { $cand.name } else { Get-MirrorName $cand.prefix }
         $u = if ($cand.prefix) { $cand.prefix + $url } else { $url }
-        $before = if (Test-Path $outFile) { (Get-Item $outFile).Length } else { 0 }
-        $cargs = @('-sS', '-L') + $CurlTlsArgs + @('--connect-timeout', '15',
-            '--speed-limit', '51200', '--speed-time', '20',
-            '-o', $outFile, '-w', '%{http_code} %{size_download}')
-        if ($before -gt 0) { $cargs += @('-C', '-') }
-        $cargs += @('--', $u)
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        $w = & $Curl @cargs 2>$null
-        $exit = $LASTEXITCODE
-        $p = ("$w").Trim() -split '\s+'
-        $code = if ($p.Count -ge 1) { $p[0] } else { '000' }
-        $got = if ($p.Count -ge 2 -and $p[1] -match '^\d+$') { [int64]$p[1] } else { 0 }
-        $cur = if (Test-Path $outFile) { (Get-Item $outFile).Length } else { 0 }
-        $complete = ($expectedSize -gt 0 -and $cur -eq $expectedSize) -or
-                    ($expectedSize -le 0 -and $exit -eq 0 -and $code -eq '200')
-        if ($complete) {
-            $sec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
-            $speedKb = if ($sw.Elapsed.TotalSeconds -gt 0.05) { [math]::Round($got / $sw.Elapsed.TotalSeconds / 1KB) } else { 0 }
-            return [pscustomobject]@{ ok = $true; mirror = $name; seconds = $sec; speedKb = $speedKb }
-        }
-        # 代理返回错误页时会写进文件，回滚到本次尝试前的大小
-        if ((Test-Path $outFile) -and $cur -gt $before -and $code -notin '206', '416') {
-            try {
-                $fs = [IO.File]::Open($outFile, 'Open', 'Write')
-                $fs.SetLength($before); $fs.Close()
+        # 动态限速：低于该通道实测速度的 40%（下限 MinSpeedKB，上限 1MB/s）持续 10 秒就换线；-Relaxed 时放宽
+        $candSpeed = if ($cand.speed) { [double]$cand.speed } else { 0 }
+        $speedLimit = if ($Relaxed) { 10240 } else { [int][math]::Max($MinSpeedKB * 1024, [math]::Min($candSpeed * 0.4, 1MB)) }
+        $speedTime = if ($Relaxed) { 30 } else { 10 }
+        $tryNoResume = $false
+        while ($true) {
+            $before = if (Test-Path $outFile) { (Get-Item $outFile).Length } else { 0 }
+            $cargs = @('-sS', '-L') + $CurlTlsArgs + @('--connect-timeout', '15',
+                '--speed-limit', "$speedLimit", '--speed-time', "$speedTime",
+                '-o', $outFile, '-w', '%{http_code} %{size_download}')
+            if ($before -gt 0 -and -not $tryNoResume) { $cargs += @('-C', '-') }
+            $cargs += @('--', $u)
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $w = & $Curl @cargs 2>$null
+            $exit = $LASTEXITCODE
+            $p = ("$w").Trim() -split '\s+'
+            $code = if ($p.Count -ge 1) { $p[0] } else { '000' }
+            $got = if ($p.Count -ge 2 -and $p[1] -match '^\d+$') { [int64]$p[1] } else { 0 }
+            $cur = if (Test-Path $outFile) { (Get-Item $outFile).Length } else { 0 }
+            $complete = ($expectedSize -gt 0 -and $cur -eq $expectedSize) -or
+                        ($expectedSize -le 0 -and $exit -eq 0 -and $code -eq '200')
+            if ($complete) {
+                $sec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+                $speedKb = if ($sw.Elapsed.TotalSeconds -gt 0.05) { [math]::Round($got / $sw.Elapsed.TotalSeconds / 1KB) } else { 0 }
+                return [pscustomobject]@{ ok = $true; mirror = $name; seconds = $sec; speedKb = $speedKb }
             }
-            catch { }
+            # 服务器不支持 Range 续传（curl exit 33）：删掉残文件，从头重试一次
+            if ($exit -eq 33 -and $before -gt 0 -and -not $tryNoResume) {
+                Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+                $tryNoResume = $true
+                continue
+            }
+            # 代理返回错误页时会写进文件，回滚到本次尝试前的大小
+            if ((Test-Path $outFile) -and $cur -gt $before -and $code -notin '206', '416') {
+                try {
+                    $fs = [IO.File]::Open($outFile, 'Open', 'Write')
+                    $fs.SetLength($before); $fs.Close()
+                }
+                catch { }
+            }
+            $why = if ($code -eq '416') { '416 范围不符' }
+                   elseif ($exit -eq 28) { "低于 $([math]::Round($speedLimit/1KB))KB/s 持续 ${speedTime}s" }
+                   elseif ($exit -ne 0) { "curl=$exit http=$code" }
+                   else { "http=$code 已得 $([math]::Round($cur/1KB))KB" }
+            Write-Log "换线: $name 失败 ($why)"
+            break
         }
-        $why = if ($code -eq '416') { '416 范围不符' }
-               elseif ($exit -ne 0) { "curl=$exit http=$code" }
-               else { "http=$code 已得 $([math]::Round($cur/1KB))KB" }
-        Write-Log "换线: $name 失败 ($why)"
     }
     return [pscustomobject]@{ ok = $false }
 }
@@ -316,6 +377,10 @@ $shaSource = if ($Sha256) { '参数' } elseif ($info -and $info.shaSource) { $in
 
 Write-Log ("源: {0} | 大小: {1} | sha256: {2}" -f $fileName, $(if ($expectedSize -gt 0) { Format-Size $expectedSize } else { '未知' }), $(if ($expectedSha) { "有($shaSource)" } else { '无' }))
 
+if ($RequireSha256 -and -not $expectedSha) {
+    Exit-Fail '未获取到官方 SHA256，且指定了 -RequireSha256，中止下载'
+}
+
 function Test-ExistingFile {
     if ($Force -or -not (Test-Path $outFile)) { return $false }
     $len = (Get-Item $outFile).Length
@@ -332,6 +397,10 @@ if (Test-ExistingFile) {
     if ($AsJson) { $res | ConvertTo-Json -Depth 4 } else { Write-Log "已存在且校验通过: $outFile" }
     exit 0
 }
+# -Force 时删掉旧文件，否则会被 -C - 当成续传起点（416 直接判完成）
+if ($Force -and (Test-Path $outFile)) {
+    Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+}
 # 已有同大小但校验不符的文件：先改名，避免被 -C - 当成续传
 if (-not $Force -and (Test-Path $outFile) -and $expectedSha -and $expectedSize -gt 0 -and (Get-Item $outFile).Length -eq $expectedSize) {
     $bad = "$outFile.bad"
@@ -344,7 +413,7 @@ $fresh = $false
 $ranking = $null
 if ($cached) {
     $ranking = $cached.ranking
-    Write-Log ("排名(缓存 {0}h 前): {1}" -f $cached.ageHours, (($ranking | ForEach-Object { "$($_.name) $([math]::Round($_.speed/1KB))KB/s" }) -join ' > '))
+    Write-Log ("排名(缓存 {0} 分钟前): {1}" -f $cached.ageMinutes, (($ranking | ForEach-Object { "$($_.name) $([math]::Round($_.speed/1KB))KB/s" }) -join ' > '))
 }
 else {
     $fresh = $true
@@ -363,7 +432,8 @@ $viable = @($ranking | Where-Object { $_.speed -ge ($MinSpeedKB * 1024) })
 $useXunlei = $false
 $reason = ''
 if ($XunleiAvailable) {
-    if ($expectedSize -ge $XunleiThresholdBytes) { $useXunlei = $true; $reason = "≥500MB" }
+    if ($ForceXunlei) { $useXunlei = $true; $reason = '强制' }
+    elseif ($expectedSize -ge $XunleiThresholdBytes) { $useXunlei = $true; $reason = "≥500MB" }
     elseif ($viable.Count -eq 0) { $useXunlei = $true; $reason = "无镜像达 ${MinSpeedKB}KB/s" }
 }
 
@@ -401,6 +471,12 @@ if (-not $result) {
             catch { Write-Log "迅雷失败: $_" }
         }
     }
+    if (-not $dl.ok) {
+        Write-Log '所有通道都被限速中断，放宽限速重试'
+        $relaxOrder = if ($viable.Count -gt 0) { $viable } else { @($ranking) }
+        if (@($relaxOrder).Count -eq 0) { $relaxOrder = $order }
+        $dl = Invoke-MirrorDownload $Url $outFile $expectedSize $relaxOrder -Relaxed
+    }
     if (-not $dl.ok) { Exit-Fail '所有通道均未完成下载' }
     $result = [pscustomobject]@{ ok = $true; file = $outFile; mirror = $dl.mirror; bytes = (Get-Item $outFile).Length; seconds = $dl.seconds; speedKb = $dl.speedKb; sha256 = $expectedSha; verified = $false; via = 'mirror' }
     if ($result.via -eq 'mirror') {
@@ -421,7 +497,7 @@ if ($expectedSha) {
 }
 else {
     $result.sha256 = $actualSha
-    Write-Log "校验: 无官方校验值，仅记录实际 sha256 $actualSha"
+    Write-Log "校验: 无官方校验值，仅记录实际 sha256 $actualSha（可用 -Sha256 手动指定校验值）"
 }
 
 if ($AsJson) { $result | ConvertTo-Json -Depth 4 }

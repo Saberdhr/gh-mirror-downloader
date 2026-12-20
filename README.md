@@ -42,7 +42,7 @@ Linux/macOS 上单文件获取可用：`curl -L -o ghdl.ps1 https://raw.githubus
 ### 3. 下载第一个文件
 
 ```powershell
-pwsh -File .\ghdl.ps1 "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip" .\downloads
+pwsh -File .\ghdl.ps1 "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip"
 ```
 
 预期输出：
@@ -52,10 +52,10 @@ pwsh -File .\ghdl.ps1 "https://github.com/BurntSushi/ripgrep/releases/download/1
 [ghdl] 测速: direct 334KB/s > gh-proxy.com 315KB/s > cdn.gh-proxy.com 311KB/s > hk.gh-proxy.com 29KB/s
 [ghdl] 下载: direct 2.0 MB 用时 3.6s (560 KB/s)
 [ghdl] 校验: OK (ripgrep-14.1.1-x86_64-pc-windows-msvc.zip.sha256) d0f53402...
-[ghdl] 完成: ./downloads/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip
+[ghdl] 完成: C:\Users\<用户名>\Downloads\ripgrep-14.1.1-x86_64-pc-windows-msvc.zip
 ```
 
-文件会出现在 `.\downloads\` 目录下，校验通过才算成功。
+文件会出现在系统的“下载”文件夹里（Linux/macOS 为 `~/Downloads`），校验通过才算成功。
 
 ## 用法
 
@@ -84,13 +84,13 @@ pwsh -File ghdl.ps1 "<下载URL>" [<输出目录>] [参数]
 
 | 场景 | 命令 |
 |---|---|
-| 下载到指定目录 | `pwsh -File ghdl.ps1 "<URL>" D:\downloads` |
-| 已存在且校验通过时直接跳过（默认行为）；想强制重下 | `pwsh -File ghdl.ps1 "<URL>" . -Force` |
-| 不用迅雷（或非 Windows / 没装迅雷） | `pwsh -File ghdl.ps1 "<URL>" . -NoXunlei` |
-| 迅雷落盘目录不是默认位置（`D:\迅雷下载` 不存在时用 `~/Downloads`） | `pwsh -File ghdl.ps1 "<URL>" . -XunleiDir "E:\迅雷下载"` |
-| 手动指定 SHA256 校验值 | `pwsh -File ghdl.ps1 "<URL>" . -Sha256 <64位hex>` |
-| 怀疑缓存排名过时，强制重新测速 | `pwsh -File ghdl.ps1 "<URL>" . -NoCache` |
-| 在脚本/自动化里调用，要机器可读输出 | `pwsh -File ghdl.ps1 "<URL>" . -AsJson`，按退出码判断成败 |
+| 下载到指定目录（不传则默认下到系统“下载”文件夹） | `pwsh -File ghdl.ps1 "<URL>" D:\downloads` |
+| 已存在且校验通过时直接跳过（默认行为）；想强制重下 | `pwsh -File ghdl.ps1 "<URL>" -Force` |
+| 不用迅雷（或非 Windows / 没装迅雷） | `pwsh -File ghdl.ps1 "<URL>" -NoXunlei` |
+| 迅雷落盘目录不是默认位置（`D:\迅雷下载` 不存在时用 `~/Downloads`） | `pwsh -File ghdl.ps1 "<URL>" -XunleiDir "E:\迅雷下载"` |
+| 手动指定 SHA256 校验值 | `pwsh -File ghdl.ps1 "<URL>" -Sha256 <64位hex>` |
+| 怀疑缓存排名过时，强制重新测速 | `pwsh -File ghdl.ps1 "<URL>" -NoCache` |
+| 在脚本/自动化里调用，要机器可读输出 | `pwsh -File ghdl.ps1 "<URL>" -AsJson`，按退出码判断成败 |
 | 觉得 100KB/s 可用门槛不合适 | 加 `-MinSpeedKB 50`（调低）或 `-MinSpeedKB 200`（调高） |
 
 ### 给 AI / 自动化调用
@@ -98,7 +98,7 @@ pwsh -File ghdl.ps1 "<下载URL>" [<输出目录>] [参数]
 本脚本面向命令行调用设计，AI agent 直接执行即可：
 
 ```powershell
-pwsh -NoProfile -File ghdl.ps1 "<URL>" <输出目录> -AsJson
+pwsh -NoProfile -File ghdl.ps1 "<URL>" [<输出目录>] -AsJson
 ```
 
 - `-AsJson` 时 stdout 只有一段 JSON：成功为 `{ok:true, file, mirror, bytes, seconds, speedKb, sha256, verified, via}`，失败为 `{ok:false, error}`，日志不输出，便于解析
@@ -115,11 +115,11 @@ pwsh -NoProfile -File ghdl.ps1 "<URL>" <输出目录> -AsJson
 ### 常见问题
 
 - **提示 `pwsh` 不是命令**：没装 PowerShell 7，执行 `winget install Microsoft.PowerShell`，或用 `pwsh --version` 确认版本 ≥ 7。
-- **脚本被安全策略拦截**：`pwsh -ExecutionPolicy Bypass -File .\ghdl.ps1 "<URL>" .\downloads`
+- **脚本被安全策略拦截**：`pwsh -ExecutionPolicy Bypass -File .\ghdl.ps1 "<URL>"`
 - **校验失败，文件被改名 `.bad`**：镜像返回了错误页或内容不符，换个时间重试，或加 `-NoCache` 重新测速；确认无误后可手动核对 `-Sha256`。
 - **迅雷分支超时/失败**：确认迅雷已安装并能启动；或加 `-NoXunlei` 只用镜像下载。
 - **GitHub API 限流（匿名 60 次/小时）**：脚本会自动退回“只记录实际 SHA256”模式，不影响下载；设置 `GH_TOKEN` 环境变量可提高限额。
-- **Linux/macOS**：`curl` 与 `pwsh` 需自行安装；脚本会自动禁用迅雷分支，输出中的 `NUL` 会自动换成 `/dev/null`。
+- **Linux/macOS**：`curl` 与 `pwsh` 需自行安装；脚本会自动禁用迅雷分支，curl 的空设备参数 `NUL` 会自动换成 `/dev/null`。
 
 ### 参数
 
@@ -136,11 +136,6 @@ pwsh -NoProfile -File ghdl.ps1 "<URL>" <输出目录> -AsJson
 | `-MinSpeedKB <n>` | 判定通道可用的最低速度（KB/s），默认 100 |
 | `-XunleiTimeoutSec <n>` | 迅雷等待超时秒数，默认 1800 |
 | `-XunleiDir <path>` | 迅雷落盘目录；默认自动（有 `D:\迅雷下载` 用它，否则 `~/Downloads`） |
-
-### 退出码
-
-- `0`：下载成功且校验通过（或文件已存在且校验通过）
-- `1`：失败（无可用通道、迅雷失败、校验不匹配等）
 
 ## 候选池
 

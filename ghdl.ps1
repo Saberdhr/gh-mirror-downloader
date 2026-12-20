@@ -1,6 +1,18 @@
 <#
 GitHub 下载器：候选池现场测速 → 24h 排名缓存 → curl 续传自动换线 → SHA256 校验 → 大文件走迅雷。
 用法: pwsh -File tools/ghdl.ps1 <url> [<outdir>] [-Sha256 <hex>] [-NoXunlei] [-NoCache] [-Force] [-AsJson]
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+本脚本仅用于下载公开可访问的资源，不托管任何第三方内容，也不保证任何镜像站点的
+可用性、速度或安全性；镜像站点均为第三方服务，使用前请自行评估风险。请遵守当地
+法律法规及 GitHub 服务条款，仅下载你有权下载的内容。本项目与 GitHub, Inc. 及任何
+镜像提供方无关联。
 #>
 param(
     [Parameter(Position = 0, Mandatory = $true)]

@@ -66,7 +66,7 @@ pwsh -File ghdl.ps1 "<下载URL>" [<输出目录>] [参数]
 ```
 
 - 第 1 个参数是必填的下载 URL（如 `https://github.com/<owner>/<repo>/releases/download/<tag>/<文件名>`）
-- 第 2 个参数是输出目录，可省略，默认当前目录；目录不存在会自动创建
+- 第 2 个参数是输出目录，可省略，默认下载到系统的“下载”文件夹（Windows 上通常是 `C:\Users\<用户名>\Downloads`，Linux/macOS 为 `~/Downloads`）；目录不存在会自动创建
 - 文件名自动从 URL 最后一段解析，无需手动指定
 
 ### 输出怎么看
@@ -126,7 +126,7 @@ pwsh -NoProfile -File ghdl.ps1 "<URL>" <输出目录> -AsJson
 | 参数 | 说明 |
 |---|---|
 | `-Url`（位置 0，必填） | 要下载的 URL |
-| `-OutDir`（位置 1） | 输出目录，默认 `.` |
+| `-OutDir`（位置 1） | 输出目录，默认系统“下载”文件夹（如 `C:\Users\<用户名>\Downloads` / `~/Downloads`） |
 | `-Sha256 <hex>` | 手动指定校验值（覆盖自动获取的值） |
 | `-NoXunlei` | 禁用迅雷兜底 |
 | `-NoCache` | 忽略排名缓存，强制重新测速 |

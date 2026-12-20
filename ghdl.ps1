@@ -20,7 +20,7 @@ param(
     [string]$Url,
 
     [Parameter(Position = 1)]
-    [string]$OutDir = '.',
+    [string]$OutDir,
 
     [string]$Sha256,
 
@@ -295,6 +295,17 @@ elseif (-not $IsWin) { Write-Log '非 Windows 平台：已自动禁用迅雷分�
 
 $fileName = [uri]::UnescapeDataString(([uri]$Url).AbsolutePath.TrimEnd('/').Split('/')[-1])
 if (-not $fileName) { Write-Error '无法从 URL 解析文件名'; exit 1 }
+# 未指定输出目录时：Windows 用系统"下载"文件夹（如 C:\Users\<用户>\Downloads），其他平台用 ~/Downloads
+if (-not $OutDir) {
+    $OutDir = Join-Path $HOME 'Downloads'
+    if ($IsWin) {
+        try {
+            $dl = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
+            if ($dl) { $OutDir = $dl }
+        }
+        catch { }
+    }
+}
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
 $outFile = Join-Path (Resolve-Path $OutDir).Path $fileName
 

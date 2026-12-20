@@ -1,6 +1,6 @@
 <#
 GitHub 下载器：候选池现场测速 → 24h 排名缓存 → curl 续传自动换线 → SHA256 校验 → 大文件走迅雷。
-用法: pwsh -File tools/ghdl.ps1 <url> [<outdir>] [-Sha256 <hex>] [-NoXunlei] [-NoCache] [-Force] [-AsJson]
+用法: pwsh -File ghdl.ps1 <url> [<outdir>] [-Sha256 <hex>] [-NoXunlei] [-NoCache] [-Force] [-AsJson]
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
 INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
@@ -13,6 +13,7 @@ DEALINGS IN THE SOFTWARE.
 可用性、速度或安全性；镜像站点均为第三方服务，使用前请自行评估风险。请遵守当地
 法律法规及 GitHub 服务条款，仅下载你有权下载的内容。本项目与 GitHub, Inc. 及任何
 镜像提供方无关联。
+#Requires -Version 7.0
 #>
 param(
     [Parameter(Position = 0, Mandatory = $true)]
@@ -31,10 +32,20 @@ param(
     [int]$ProbeSeconds = 6,
     [int]$MinSpeedKB = 100,
     [int]$XunleiTimeoutSec = 1800,
-    [string]$XunleiDir = 'D:\迅雷下载'
+    [string]$XunleiDir
 )
 
 $ErrorActionPreference = 'Stop'
+
+# 跨平台检测：Windows 用 curl.exe + NUL + --ssl-no-revoke；其他平台用 curl + /dev/null
+$IsWin = [bool]$IsWindows
+$NullDev = if ($IsWin) { 'NUL' } else { '/dev/null' }
+$Curl = $null
+if (Get-Command curl.exe -ErrorAction SilentlyContinue) { $Curl = 'curl.exe' }
+elseif (Get-Command curl -ErrorAction SilentlyContinue) { $Curl = 'curl' }
+else { throw '未找到 curl：Windows 10/11 自带 curl.exe；Linux/macOS 请先安装 curl' }
+$CurlTlsArgs = [string[]]@()
+if ($IsWin) { $CurlTlsArgs = [string[]]@('--ssl-no-revoke') }
 
 # 候选池：不分好坏、不删条目，每次现场测速决定先后。新增镜像直接加在这里。
 $MirrorPool = @(
@@ -76,6 +87,13 @@ function Get-MirrorName([string]$prefix) {
     try { return ([uri]$prefix).Host } catch { return $prefix }
 }
 
+function Get-GitHubHeaders {
+    $h = @{ 'User-Agent' = 'ghdl'; Accept = 'application/vnd.github+json' }
+    $tok = if ($env:GH_TOKEN) { $env:GH_TOKEN } elseif ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { $null }
+    if ($tok) { $h['Authorization'] = "Bearer $tok" }
+    return $h
+}
+
 function Get-GitHubAssetInfo([string]$url) {
     $m = [regex]::Match($url, '^https?://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/?#]+)')
     if (-not $m.Success) { return $null }
@@ -84,7 +102,7 @@ function Get-GitHubAssetInfo([string]$url) {
     $tag = $m.Groups[3].Value
     $asset = [uri]::UnescapeDataString($m.Groups[4].Value)
     try {
-        $headers = @{ 'User-Agent' = 'ghdl'; Accept = 'application/vnd.github+json' }
+        $headers = Get-GitHubHeaders
         $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/tags/$tag" -Headers $headers -TimeoutSec 20
         $a = @($rel.assets) | Where-Object { $_.name -eq $asset } | Select-Object -First 1
         $size = if ($a) { [int64]$a.size } else { 0 }
@@ -99,7 +117,7 @@ function Get-GitHubAssetInfo([string]$url) {
                 try {
                     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ghdl-sums-" + [Guid]::NewGuid().ToString('N') + '.txt')
                     try {
-                        & curl.exe -sS -L --ssl-no-revoke --max-time 20 -A 'ghdl' -o $tmp -- $sums.browser_download_url 2>$null | Out-Null
+                        & $Curl -sS -L @CurlTlsArgs --max-time 20 -A 'ghdl' -o $tmp -- $sums.browser_download_url 2>$null | Out-Null
                         $txt = if (Test-Path $tmp) { [IO.File]::ReadAllText($tmp) } else { '' }
                     }
                     finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
@@ -127,7 +145,7 @@ function Get-GitHubAssetInfo([string]$url) {
 
 function Get-RemoteSize([string]$targetUrl, [string]$prefix) {
     $u = if ($prefix) { $prefix + $targetUrl } else { $targetUrl }
-    $hdr = & curl.exe -sS -L -I --ssl-no-revoke --max-time 15 -- $u 2>$null
+    $hdr = & $Curl -sS -L -I @CurlTlsArgs --max-time 15 -- $u 2>$null
     $cl = $hdr | Select-String -Pattern '^content-length:\s*(\d+)' | Select-Object -Last 1
     if ($cl) { return [int64]$cl.Matches[0].Groups[1].Value }
     return 0
@@ -138,7 +156,7 @@ function Invoke-Probe([string]$targetUrl, [int]$probeSec, [int64]$expectedSize) 
     $raw = $MirrorPool | ForEach-Object -Parallel {
         $pref = $_
         $u = if ($pref) { $pref + $using:targetUrl } else { $using:targetUrl }
-        $out = & curl.exe -sS -L --ssl-no-revoke --max-time $using:probeSec -r 0-2097151 -o NUL -w '%{http_code} %{speed_download} %{size_download}' -- $u 2>$null
+        $out = & $using:Curl -sS -L @($using:CurlTlsArgs) --max-time $using:probeSec -r 0-2097151 -o $using:NullDev -w '%{http_code} %{speed_download} %{size_download}' -- $u 2>$null
         $p = ("$out").Trim() -split '\s+'
         $name = 'direct'
         if ($pref) { try { $name = ([uri]$pref).Host } catch { $name = $pref } }
@@ -152,12 +170,12 @@ function Invoke-Probe([string]$targetUrl, [int]$probeSec, [int64]$expectedSize) 
     } -ThrottleLimit 16
 
     $working = @($raw | Where-Object {
-            if ($_.code -eq '206') { $_.size -ge 8192 }
-            elseif ($_.code -eq '200') {
-                if ($expSize -gt 0) { $_.size -eq $expSize }
-                else { $_.size -ge 262144 }
+            if ($expSize -gt 0) {
+                ($_.code -eq '206' -and $_.size -gt 0) -or ($_.code -eq '200' -and $_.size -eq $expSize)
             }
-            else { $false }
+            else {
+                ($_.code -eq '206' -and $_.size -ge 8192) -or ($_.code -eq '200' -and $_.size -ge 262144)
+            }
         } | Sort-Object speed -Descending)
     return , $working
 }
@@ -189,13 +207,13 @@ function Invoke-MirrorDownload([string]$url, [string]$outFile, [int64]$expectedS
         $name = if ($cand.name) { $cand.name } else { Get-MirrorName $cand.prefix }
         $u = if ($cand.prefix) { $cand.prefix + $url } else { $url }
         $before = if (Test-Path $outFile) { (Get-Item $outFile).Length } else { 0 }
-        $cargs = @('-sS', '-L', '--ssl-no-revoke', '--connect-timeout', '15',
+        $cargs = @('-sS', '-L') + $CurlTlsArgs + @('--connect-timeout', '15',
             '--speed-limit', '51200', '--speed-time', '20',
             '-o', $outFile, '-w', '%{http_code} %{size_download}')
         if ($before -gt 0) { $cargs += @('-C', '-') }
         $cargs += @('--', $u)
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $w = & curl.exe @cargs 2>$null
+        $w = & $Curl @cargs 2>$null
         $exit = $LASTEXITCODE
         $p = ("$w").Trim() -split '\s+'
         $code = if ($p.Count -ge 1) { $p[0] } else { '000' }
@@ -225,8 +243,9 @@ function Invoke-MirrorDownload([string]$url, [string]$outFile, [int64]$expectedS
 }
 
 function Invoke-Xunlei([string]$url, [string]$fileName, [int64]$expectedSize, [string]$outFile, [int]$timeoutSec) {
-    if (-not (Test-Path $XunleiDir)) { throw "迅雷目录不存在: $XunleiDir" }
-    $dest = Join-Path $XunleiDir $fileName
+    $dir = if ($XunleiDir) { $XunleiDir } else { Join-Path $HOME 'Downloads' }
+    if (-not (Test-Path $dir)) { throw "迅雷目录不存在: $dir（可用 -XunleiDir 指定）" }
+    $dest = Join-Path $dir $fileName
     $done = $false
     if (Test-Path $dest) {
         $len = (Get-Item $dest).Length
@@ -235,7 +254,7 @@ function Invoke-Xunlei([string]$url, [string]$fileName, [int64]$expectedSize, [s
     }
     if (-not $done) {
         $t = New-Object -ComObject ThunderAgent.Agent64
-        $t.AddTask($url, $fileName, $XunleiDir, '', '', 0, 0, 0)
+        $t.AddTask($url, $fileName, $dir, '', '', 0, 0, 0)
         $t.CommitTasks()
         $sw = [Diagnostics.Stopwatch]::StartNew()
         while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
@@ -252,6 +271,20 @@ function Invoke-Xunlei([string]$url, [string]$fileName, [int64]$expectedSize, [s
 }
 
 # ---------- 主流程 ----------
+# 非 Windows 没有迅雷 COM，自动禁用迅雷分支；Windows 上未装迅雷也自动禁用
+$XunleiAvailable = $IsWin -and (-not $NoXunlei)
+if ($XunleiAvailable -and -not $XunleiDir) {
+    $XunleiDir = if (Test-Path 'D:\迅雷下载') { 'D:\迅雷下载' } else { Join-Path $HOME 'Downloads' }
+}
+if ($XunleiAvailable) {
+    try {
+        if (-not [type]::GetTypeFromProgID('ThunderAgent.Agent64')) { $XunleiAvailable = $false }
+    }
+    catch { $XunleiAvailable = $false }
+    if (-not $XunleiAvailable) { Write-Log '未检测到迅雷 COM，已自动禁用迅雷分支' }
+}
+elseif (-not $IsWin) { Write-Log '非 Windows 平台：已自动禁用迅雷分支' }
+
 $fileName = [uri]::UnescapeDataString(([uri]$Url).AbsolutePath.TrimEnd('/').Split('/')[-1])
 if (-not $fileName) { Write-Error '无法从 URL 解析文件名'; exit 1 }
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
@@ -310,7 +343,7 @@ if ($expectedSize -le 0 -and @($ranking).Count -gt 0) {
 $viable = @($ranking | Where-Object { $_.speed -ge ($MinSpeedKB * 1024) })
 $useXunlei = $false
 $reason = ''
-if (-not $NoXunlei) {
+if ($XunleiAvailable) {
     if ($expectedSize -ge $XunleiThresholdBytes) { $useXunlei = $true; $reason = "≥500MB" }
     elseif ($viable.Count -eq 0) { $useXunlei = $true; $reason = "无镜像达 ${MinSpeedKB}KB/s" }
 }
@@ -327,7 +360,10 @@ if ($useXunlei) {
 
 if (-not $result) {
     $order = if ($viable.Count -gt 0) { $viable } else { @($ranking) }
-    if (@($order).Count -eq 0) { Write-Log '失败: 没有任何可用通道'; exit 1 }
+    if (@($order).Count -eq 0) {
+        Write-Log '所有通道测速失败，最后尝试直连'
+        $order = @([pscustomobject]@{ prefix = ''; name = 'direct'; speed = 0 })
+    }
     $dl = Invoke-MirrorDownload $Url $outFile $expectedSize $order
     if (-not $dl.ok -and $cached) {
         Write-Log '缓存排名全部失败，重新测速'
@@ -337,7 +373,7 @@ if (-not $result) {
         if (@($ranking).Count -gt 0) { $dl = Invoke-MirrorDownload $Url $outFile $expectedSize $ranking }
     }
     if (-not $dl.ok) {
-        if (-not $NoXunlei) {
+        if ($XunleiAvailable) {
             Write-Log '镜像全部失败，转迅雷'
             try {
                 Invoke-Xunlei $Url $fileName $expectedSize $outFile $XunleiTimeoutSec

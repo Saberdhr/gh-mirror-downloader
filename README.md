@@ -86,3 +86,11 @@ $MirrorPool = @(
 - 迅雷分支依赖 Windows COM 组件 `ThunderAgent.Agent64` 和本机迅雷安装，非 Windows 或未安装迅雷时请加 `-NoXunlei`。
 - 无官方校验值可获取时，脚本会记录实际 SHA256 并在输出中注明。
 - 本脚本为 Windows PowerShell 7 环境编写，依赖 `curl.exe`。
+
+## 免责声明 / Disclaimer
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+本脚本仅用于下载公开可访问的资源，不包含、不托管任何第三方内容，也不保证任何镜像站点的可用性、速度或安全性。镜像站点均为第三方服务，使用前请自行评估风险；因使用本脚本或第三方镜像造成的任何直接或间接损失，作者不承担责任。请遵守当地法律法规及 GitHub 的服务条款，仅下载你有权下载的内容。本项目与 GitHub, Inc. 及任何镜像提供方无关联。
+
+This script is provided for downloading publicly accessible resources only. It does not host or distribute any third-party content, and makes no guarantee regarding the availability, speed, or safety of any mirror site. Mirror sites are third-party services; use them at your own risk. The authors are not liable for any direct or indirect damages arising from the use of this script or third-party mirrors. You are responsible for complying with applicable laws and GitHub's Terms of Service, and for downloading only content you are authorized to download. This project is not affiliated with GitHub, Inc. or any mirror provider.

@@ -1,0 +1,363 @@
+<#
+GitHub 下载器：候选池现场测速 → 24h 排名缓存 → curl 续传自动换线 → SHA256 校验 → 大文件走迅雷。
+用法: pwsh -File tools/ghdl.ps1 <url> [<outdir>] [-Sha256 <hex>] [-NoXunlei] [-NoCache] [-Force] [-AsJson]
+#>
+param(
+    [Parameter(Position = 0, Mandatory = $true)]
+    [string]$Url,
+
+    [Parameter(Position = 1)]
+    [string]$OutDir = '.',
+
+    [string]$Sha256,
+
+    [switch]$NoXunlei,
+    [switch]$NoCache,
+    [switch]$Force,
+    [switch]$AsJson,
+
+    [int]$ProbeSeconds = 6,
+    [int]$MinSpeedKB = 100,
+    [int]$XunleiTimeoutSec = 1800,
+    [string]$XunleiDir = 'D:\迅雷下载'
+)
+
+$ErrorActionPreference = 'Stop'
+
+# 候选池：不分好坏、不删条目，每次现场测速决定先后。新增镜像直接加在这里。
+$MirrorPool = @(
+    '',                               # 直连
+    'https://cdn.gh-proxy.com/',
+    'https://gh-proxy.org/',
+    'https://hk.gh-proxy.com/',
+    'https://gh-proxy.com/',
+    'https://ghproxy.net/',
+    'https://ghfast.top/',
+    'https://gh.llkk.cc/',
+    'https://ghproxy.cfd/',
+    'https://gitproxy.click/',
+    'https://gh.ddlc.top/',
+    'https://github.moeyy.xyz/',
+    'https://hub.gitmirror.com/',
+    'https://ghp.ci/',
+    'https://gh.xmly.dev/',
+    'https://mirror.ghproxy.com/'
+)
+
+$CacheDir = Join-Path $PSScriptRoot '.cache'
+$RankCacheFile = Join-Path $CacheDir 'ghdl-rank.json'
+$RankTtlHours = 24
+$XunleiThresholdBytes = [int64]500 * 1MB
+
+function Write-Log([string]$msg) {
+    if (-not $AsJson) { Write-Host "[ghdl] $msg" }
+}
+
+function Format-Size([double]$bytes) {
+    if ($bytes -ge 1GB) { return '{0:N2} GB' -f ($bytes / 1GB) }
+    if ($bytes -ge 1MB) { return '{0:N1} MB' -f ($bytes / 1MB) }
+    return '{0:N0} KB' -f ($bytes / 1KB)
+}
+
+function Get-MirrorName([string]$prefix) {
+    if (-not $prefix) { return 'direct' }
+    try { return ([uri]$prefix).Host } catch { return $prefix }
+}
+
+function Get-GitHubAssetInfo([string]$url) {
+    $m = [regex]::Match($url, '^https?://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/?#]+)')
+    if (-not $m.Success) { return $null }
+    $owner = $m.Groups[1].Value
+    $repo = $m.Groups[2].Value
+    $tag = $m.Groups[3].Value
+    $asset = [uri]::UnescapeDataString($m.Groups[4].Value)
+    try {
+        $headers = @{ 'User-Agent' = 'ghdl'; Accept = 'application/vnd.github+json' }
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$owner/$repo/releases/tags/$tag" -Headers $headers -TimeoutSec 20
+        $a = @($rel.assets) | Where-Object { $_.name -eq $asset } | Select-Object -First 1
+        $size = if ($a) { [int64]$a.size } else { 0 }
+        $digest = $null
+        $src = $null
+        if ($a -and $a.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+            $digest = $Matches[1].ToLower(); $src = 'api'
+        }
+        if (-not $digest) {
+            $sums = @($rel.assets) | Where-Object { $_.name -match '^(?i)sha256sums?(\.txt)?$' -or $_.name -eq "$asset.sha256" } | Select-Object -First 1
+            if ($sums) {
+                try {
+                    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ghdl-sums-" + [Guid]::NewGuid().ToString('N') + '.txt')
+                    try {
+                        & curl.exe -sS -L --ssl-no-revoke --max-time 20 -A 'ghdl' -o $tmp -- $sums.browser_download_url 2>$null | Out-Null
+                        $txt = if (Test-Path $tmp) { [IO.File]::ReadAllText($tmp) } else { '' }
+                    }
+                    finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+                    # sha256sum 格式: "<hex>  <name>" 或 PowerShell Get-FileHash 格式: "SHA256 hash of <name>:\n<hex>"
+                    foreach ($line in ($txt -split "`r?`n")) {
+                        $mm = [regex]::Match($line.Trim(), '^([0-9a-fA-F]{64})\s+\*?(.+)$')
+                        if ($mm.Success -and (Split-Path $mm.Groups[2].Value.Trim() -Leaf) -eq $asset) {
+                            $digest = $mm.Groups[1].Value.ToLower(); $src = $sums.name; break
+                        }
+                    }
+                    if (-not $digest) {
+                        $mm = [regex]::Match($txt, '(?is)SHA256\s+hash\s+of\s+' + [regex]::Escape($asset) + ':\s*([0-9a-fA-F]{64})')
+                        if ($mm.Success) { $digest = $mm.Groups[1].Value.ToLower(); $src = $sums.name }
+                    }
+                }
+                catch { }
+            }
+        }
+        return [pscustomobject]@{ size = $size; sha256 = $digest; shaSource = $src }
+    }
+    catch {
+        return $null
+    }
+}
+
+function Get-RemoteSize([string]$targetUrl, [string]$prefix) {
+    $u = if ($prefix) { $prefix + $targetUrl } else { $targetUrl }
+    $hdr = & curl.exe -sS -L -I --ssl-no-revoke --max-time 15 -- $u 2>$null
+    $cl = $hdr | Select-String -Pattern '^content-length:\s*(\d+)' | Select-Object -Last 1
+    if ($cl) { return [int64]$cl.Matches[0].Groups[1].Value }
+    return 0
+}
+
+function Invoke-Probe([string]$targetUrl, [int]$probeSec, [int64]$expectedSize) {
+    $expSize = $expectedSize
+    $raw = $MirrorPool | ForEach-Object -Parallel {
+        $pref = $_
+        $u = if ($pref) { $pref + $using:targetUrl } else { $using:targetUrl }
+        $out = & curl.exe -sS -L --ssl-no-revoke --max-time $using:probeSec -r 0-2097151 -o NUL -w '%{http_code} %{speed_download} %{size_download}' -- $u 2>$null
+        $p = ("$out").Trim() -split '\s+'
+        $name = 'direct'
+        if ($pref) { try { $name = ([uri]$pref).Host } catch { $name = $pref } }
+        [pscustomobject]@{
+            prefix = $pref
+            name   = $name
+            code   = if ($p.Count -ge 1) { $p[0] } else { '000' }
+            speed  = if ($p.Count -ge 2 -and $p[1] -match '^[\d.]+$') { [double]$p[1] } else { 0 }
+            size   = if ($p.Count -ge 3 -and $p[2] -match '^[\d.]+$') { [double]$p[2] } else { 0 }
+        }
+    } -ThrottleLimit 16
+
+    $working = @($raw | Where-Object {
+            if ($_.code -eq '206') { $_.size -ge 8192 }
+            elseif ($_.code -eq '200') {
+                if ($expSize -gt 0) { $_.size -eq $expSize }
+                else { $_.size -ge 262144 }
+            }
+            else { $false }
+        } | Sort-Object speed -Descending)
+    return , $working
+}
+
+function Read-RankCache {
+    if ($NoCache -or -not (Test-Path $RankCacheFile)) { return $null }
+    try {
+        $e = Get-Content $RankCacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $age = (Get-Date) - [datetime]$e.created
+        if ($age.TotalHours -le $RankTtlHours -and @($e.ranking).Count -gt 0) {
+            return [pscustomobject]@{ ageHours = [math]::Round($age.TotalHours, 1); ranking = @($e.ranking) }
+        }
+    }
+    catch { }
+    return $null
+}
+
+function Write-RankCache($ranking) {
+    try {
+        if (-not (Test-Path $CacheDir)) { New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null }
+        [pscustomobject]@{ created = (Get-Date).ToString('o'); ranking = @($ranking) } |
+            ConvertTo-Json -Depth 5 | Set-Content -Path $RankCacheFile -Encoding UTF8
+    }
+    catch { }
+}
+
+function Invoke-MirrorDownload([string]$url, [string]$outFile, [int64]$expectedSize, $ranking) {
+    foreach ($cand in $ranking) {
+        $name = if ($cand.name) { $cand.name } else { Get-MirrorName $cand.prefix }
+        $u = if ($cand.prefix) { $cand.prefix + $url } else { $url }
+        $before = if (Test-Path $outFile) { (Get-Item $outFile).Length } else { 0 }
+        $cargs = @('-sS', '-L', '--ssl-no-revoke', '--connect-timeout', '15',
+            '--speed-limit', '51200', '--speed-time', '20',
+            '-o', $outFile, '-w', '%{http_code} %{size_download}')
+        if ($before -gt 0) { $cargs += @('-C', '-') }
+        $cargs += @('--', $u)
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $w = & curl.exe @cargs 2>$null
+        $exit = $LASTEXITCODE
+        $p = ("$w").Trim() -split '\s+'
+        $code = if ($p.Count -ge 1) { $p[0] } else { '000' }
+        $got = if ($p.Count -ge 2 -and $p[1] -match '^\d+$') { [int64]$p[1] } else { 0 }
+        $cur = if (Test-Path $outFile) { (Get-Item $outFile).Length } else { 0 }
+        $complete = ($expectedSize -gt 0 -and $cur -eq $expectedSize) -or
+                    ($expectedSize -le 0 -and $exit -eq 0 -and $code -eq '200')
+        if ($complete) {
+            $sec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+            $speedKb = if ($sw.Elapsed.TotalSeconds -gt 0.05) { [math]::Round($got / $sw.Elapsed.TotalSeconds / 1KB) } else { 0 }
+            return [pscustomobject]@{ ok = $true; mirror = $name; seconds = $sec; speedKb = $speedKb }
+        }
+        # 代理返回错误页时会写进文件，回滚到本次尝试前的大小
+        if ((Test-Path $outFile) -and $cur -gt $before -and $code -notin '206', '416') {
+            try {
+                $fs = [IO.File]::Open($outFile, 'Open', 'Write')
+                $fs.SetLength($before); $fs.Close()
+            }
+            catch { }
+        }
+        $why = if ($code -eq '416') { '416 范围不符' }
+               elseif ($exit -ne 0) { "curl=$exit http=$code" }
+               else { "http=$code 已得 $([math]::Round($cur/1KB))KB" }
+        Write-Log "换线: $name 失败 ($why)"
+    }
+    return [pscustomobject]@{ ok = $false }
+}
+
+function Invoke-Xunlei([string]$url, [string]$fileName, [int64]$expectedSize, [string]$outFile, [int]$timeoutSec) {
+    if (-not (Test-Path $XunleiDir)) { throw "迅雷目录不存在: $XunleiDir" }
+    $dest = Join-Path $XunleiDir $fileName
+    $done = $false
+    if (Test-Path $dest) {
+        $len = (Get-Item $dest).Length
+        if ($len -gt 0 -and (($expectedSize -gt 0 -and $len -eq $expectedSize) -or $expectedSize -le 0)) { $done = $true }
+        elseif ($len -eq 0) { Remove-Item -LiteralPath $dest -Force }
+    }
+    if (-not $done) {
+        $t = New-Object -ComObject ThunderAgent.Agent64
+        $t.AddTask($url, $fileName, $XunleiDir, '', '', 0, 0, 0)
+        $t.CommitTasks()
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
+            Start-Sleep -Seconds 2
+            if (Test-Path $dest) {
+                $len = (Get-Item $dest).Length
+                if ($expectedSize -gt 0 -and $len -eq $expectedSize) { $done = $true; break }
+                if ($expectedSize -le 0 -and $len -gt 0 -and -not (Test-Path "$dest.xltd")) { $done = $true; break }
+            }
+        }
+        if (-not $done) { throw "迅雷超时（${timeoutSec}s）未完成" }
+    }
+    Move-Item -LiteralPath $dest -Destination $outFile -Force
+}
+
+# ---------- 主流程 ----------
+$fileName = [uri]::UnescapeDataString(([uri]$Url).AbsolutePath.TrimEnd('/').Split('/')[-1])
+if (-not $fileName) { Write-Error '无法从 URL 解析文件名'; exit 1 }
+if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
+$outFile = Join-Path (Resolve-Path $OutDir).Path $fileName
+
+$info = Get-GitHubAssetInfo $Url
+$expectedSize = if ($info) { [int64]$info.size } else { [int64]0 }
+$expectedSha = if ($Sha256) { $Sha256.Trim().ToLower() -replace '^sha256:' } elseif ($info -and $info.sha256) { $info.sha256 } else { $null }
+$shaSource = if ($Sha256) { '参数' } elseif ($info -and $info.shaSource) { $info.shaSource } else { $null }
+
+Write-Log ("源: {0} | 大小: {1} | sha256: {2}" -f $fileName, $(if ($expectedSize -gt 0) { Format-Size $expectedSize } else { '未知' }), $(if ($expectedSha) { "有($shaSource)" } else { '无' }))
+
+function Test-ExistingFile {
+    if ($Force -or -not (Test-Path $outFile)) { return $false }
+    $len = (Get-Item $outFile).Length
+    if ($expectedSize -gt 0 -and $len -ne $expectedSize) { return $false }
+    if ($len -eq 0) { return $false }
+    if ($expectedSha) {
+        return ((Get-FileHash -Algorithm SHA256 -LiteralPath $outFile).Hash.ToLower() -eq $expectedSha)
+    }
+    return ($expectedSize -gt 0)
+}
+
+if (Test-ExistingFile) {
+    $res = [pscustomobject]@{ ok = $true; file = $outFile; mirror = '已存在'; bytes = (Get-Item $outFile).Length; seconds = 0; speedKb = 0; sha256 = $expectedSha; verified = [bool]$expectedSha; via = 'existing' }
+    if ($AsJson) { $res | ConvertTo-Json -Depth 4 } else { Write-Log "已存在且校验通过: $outFile" }
+    exit 0
+}
+# 已有同大小但校验不符的文件：先改名，避免被 -C - 当成续传
+if (-not $Force -and (Test-Path $outFile) -and $expectedSha -and $expectedSize -gt 0 -and (Get-Item $outFile).Length -eq $expectedSize) {
+    $bad = "$outFile.bad"
+    Move-Item -LiteralPath $outFile -Destination $bad -Force
+    Write-Log "已有文件校验不符，已改名 $bad，重新下载"
+}
+
+$cached = Read-RankCache
+$fresh = $false
+$ranking = $null
+if ($cached) {
+    $ranking = $cached.ranking
+    Write-Log ("排名(缓存 {0}h 前): {1}" -f $cached.ageHours, (($ranking | ForEach-Object { "$($_.name) $([math]::Round($_.speed/1KB))KB/s" }) -join ' > '))
+}
+else {
+    $fresh = $true
+    $ranking = Invoke-Probe $Url $ProbeSeconds $expectedSize
+    Write-RankCache $ranking
+    $desc = if (@($ranking).Count -gt 0) { ($ranking | ForEach-Object { "$($_.name) $([math]::Round($_.speed/1KB))KB/s" }) -join ' > ' } else { '无可用' }
+    Write-Log "测速: $desc"
+}
+
+if ($expectedSize -le 0 -and @($ranking).Count -gt 0) {
+    $expectedSize = Get-RemoteSize $Url $ranking[0].prefix
+    if ($expectedSize -gt 0) { Write-Log "大小(HEAD): $(Format-Size $expectedSize)" }
+}
+
+$viable = @($ranking | Where-Object { $_.speed -ge ($MinSpeedKB * 1024) })
+$useXunlei = $false
+$reason = ''
+if (-not $NoXunlei) {
+    if ($expectedSize -ge $XunleiThresholdBytes) { $useXunlei = $true; $reason = "≥500MB" }
+    elseif ($viable.Count -eq 0) { $useXunlei = $true; $reason = "无镜像达 ${MinSpeedKB}KB/s" }
+}
+
+$result = $null
+if ($useXunlei) {
+    Write-Log "走迅雷（$reason）: $fileName"
+    try {
+        Invoke-Xunlei $Url $fileName $expectedSize $outFile $XunleiTimeoutSec
+        $result = [pscustomobject]@{ ok = $true; file = $outFile; mirror = '迅雷'; bytes = (Get-Item $outFile).Length; seconds = 0; speedKb = 0; sha256 = $expectedSha; verified = $false; via = 'xunlei' }
+    }
+    catch { Write-Log "迅雷失败: $_" }
+}
+
+if (-not $result) {
+    $order = if ($viable.Count -gt 0) { $viable } else { @($ranking) }
+    if (@($order).Count -eq 0) { Write-Log '失败: 没有任何可用通道'; exit 1 }
+    $dl = Invoke-MirrorDownload $Url $outFile $expectedSize $order
+    if (-not $dl.ok -and $cached) {
+        Write-Log '缓存排名全部失败，重新测速'
+        $fresh = $true
+        $ranking = Invoke-Probe $Url $ProbeSeconds $expectedSize
+        Write-RankCache $ranking
+        if (@($ranking).Count -gt 0) { $dl = Invoke-MirrorDownload $Url $outFile $expectedSize $ranking }
+    }
+    if (-not $dl.ok) {
+        if (-not $NoXunlei) {
+            Write-Log '镜像全部失败，转迅雷'
+            try {
+                Invoke-Xunlei $Url $fileName $expectedSize $outFile $XunleiTimeoutSec
+                $dl = [pscustomobject]@{ ok = $true; mirror = '迅雷'; seconds = 0; speedKb = 0 }
+            }
+            catch { Write-Log "迅雷失败: $_" }
+        }
+    }
+    if (-not $dl.ok) { Write-Log '失败: 所有通道均未完成下载'; exit 1 }
+    $result = [pscustomobject]@{ ok = $true; file = $outFile; mirror = $dl.mirror; bytes = (Get-Item $outFile).Length; seconds = $dl.seconds; speedKb = $dl.speedKb; sha256 = $expectedSha; verified = $false; via = 'mirror' }
+    if ($result.via -eq 'mirror') {
+        Write-Log ("下载: {0} {1} 用时 {2}s ({3} KB/s)" -f $result.mirror, (Format-Size $result.bytes), $result.seconds, $result.speedKb)
+    }
+}
+
+# 校验
+$actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $outFile).Hash.ToLower()
+if ($expectedSha) {
+    if ($actualSha -ne $expectedSha) {
+        $bad = "$outFile.bad"
+        Move-Item -LiteralPath $outFile -Destination $bad -Force
+        Write-Log "校验失败: 期望 $expectedSha 实得 $actualSha，已改名 $bad"
+        exit 1
+    }
+    $result.verified = $true
+    Write-Log ("校验: OK ({0}) {1}" -f $shaSource, $actualSha)
+}
+else {
+    $result.sha256 = $actualSha
+    Write-Log "校验: 无官方校验值，仅记录实际 sha256 $actualSha"
+}
+
+if ($AsJson) { $result | ConvertTo-Json -Depth 4 }
+else { Write-Log "完成: $outFile" }
+exit 0

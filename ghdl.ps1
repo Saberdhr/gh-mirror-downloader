@@ -521,7 +521,7 @@ if ($expectedSha) {
         Exit-Fail "校验失败: 期望 $expectedSha 实得 $actualSha，已改名 $bad"
     }
     $result.verified = $true
-    Write-Log ("校验: OK ({0}) {1}" -f $shaSource, $actualSha)
+    Write-Log ("校验: OK ({0}) {1} — 官方校验已通过，无需再核对" -f $shaSource, $actualSha)
 }
 else {
     $result.sha256 = $actualSha

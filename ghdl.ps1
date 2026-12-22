@@ -346,8 +346,8 @@ function Invoke-Xunlei([string]$url, [string]$fileName, [int64]$expectedSize, [s
     }
     if (-not $done) {
         $t = New-Object -ComObject ThunderAgent.Agent64
-        $t.AddTask($url, $fileName, $dir, '', '', 0, 0, 0)
-        $t.CommitTasks()
+        [void]$t.AddTask($url, $fileName, $dir, '', '', 0, 0, 0)
+        [void]$t.CommitTasks()
         $sw = [Diagnostics.Stopwatch]::StartNew()
         while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
             Start-Sleep -Seconds 2
